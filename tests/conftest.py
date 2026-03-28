@@ -2,8 +2,9 @@
 Shared pytest fixtures.
 """
 
-import tempfile
 from pathlib import Path
+from typing import AsyncGenerator
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -22,3 +23,27 @@ def data_dir(tmp_path: Path) -> Path:
         encoding="utf-8",
     )
     return tmp_path
+
+
+async def _default_graph_events() -> AsyncGenerator[dict, None]:
+    """Default async generator that simulates a minimal successful graph run."""
+    yield {"type": "token", "content": "Hello"}
+    yield {"type": "token", "content": " world"}
+
+
+@pytest.fixture
+def mock_run_graph():
+    """
+    Patch agents.graph.supervisor.run_graph with a lightweight async generator.
+
+    Tests that need custom events can reassign mock_run_graph.side_effect:
+
+        async def custom_events(user_message, history):
+            yield {"type": "status", "content": "using tool: get_datetime_tool"}
+            yield {"type": "token", "content": "It is 12:00"}
+
+        mock_run_graph.side_effect = custom_events
+    """
+    with patch("apps.api.routes.chat.run_graph") as mock:
+        mock.side_effect = lambda **kwargs: _default_graph_events()
+        yield mock

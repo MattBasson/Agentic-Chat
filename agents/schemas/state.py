@@ -1,32 +1,23 @@
 """
 LangGraph agent state definition.
 
-AgentState is the single shared dict that flows through every node in the
-supervisor graph. All nodes read from and write to this structure.
+AgentState carries the full conversation as a list of LangChain BaseMessage
+objects. This makes history threading, tool call results, and multi-turn
+context all work by default without any manual formatting.
+
+Fields:
+    messages        Full conversation history including HumanMessage, AIMessage,
+                    and ToolMessage objects. Every node reads from and appends
+                    to this list.
+    last_tool_name  Name of the most recently invoked tool, used only to emit
+                    status events to the SSE stream. Not part of LLM logic.
 """
 
 from typing import TypedDict
 
+from langchain_core.messages import BaseMessage
+
 
 class AgentState(TypedDict, total=False):
-    # Conversation history: list of {"role": "user"|"assistant", "content": str}
-    messages: list[dict]
-
-    # The current user message being processed
-    user_message: str
-
-    # Result from intent classification node.
-    # Values: "direct" | "use_tool:read_file" | "use_tool:search_docs" | "use_tool:get_datetime"
-    intent: str
-
-    # Parsed tool name (e.g. "read_file"), populated by classify node when intent is a tool
-    tool_name: str | None
-
-    # Any argument extracted for the tool (e.g. a filename or query string)
-    tool_argument: str | None
-
-    # String result returned by the tool executor node
-    tool_result: str | None
-
-    # Final synthesized response (populated by synthesize node)
-    final_response: str | None
+    messages: list[BaseMessage]
+    last_tool_name: str | None
