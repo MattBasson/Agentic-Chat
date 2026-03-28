@@ -1,0 +1,47 @@
+Project: Agentic Chat — Architecture Notes
+==========================================
+
+Overview
+--------
+Agentic Chat is a proof-of-concept application that demonstrates how to build
+a chat interface backed by a LangGraph-based supervisor agent. The key insight
+is that the user sees a familiar chat experience, while the backend dynamically
+decides whether to answer directly or invoke one of several tools.
+
+Core Components
+---------------
+1. FastAPI Backend
+   - Exposes a single /chat endpoint using Server-Sent Events (SSE) for streaming.
+   - Manages per-conversation history in memory (suitable for single-process POC).
+
+2. LangGraph Supervisor Graph
+   - Three nodes: classify_intent → [execute_tool] → synthesize.
+   - The classify node uses the LLM to determine intent from the user message.
+   - Tool execution is optional: only invoked when the intent requires it.
+
+3. LLM Provider
+   - Uses the OpenAI-compatible API exposed by Ollama.
+   - All model settings (base URL, model name, temperature) are environment-driven.
+   - Swapping to a cloud provider requires only changing the env variables.
+
+4. Tool Layer
+   - read_file: reads a specific file from the data/ directory.
+   - search_docs: keyword searches across all .txt files in data/.
+   - get_datetime: returns the current UTC datetime.
+
+Design Goals
+------------
+- Minimal but real: every component does something genuinely useful.
+- Clean separation: UI, orchestration, model provider, and tools are all distinct modules.
+- Extensible: adding a new tool takes about 10 lines and a prompt update.
+- Local-first: no cloud services required to run the POC.
+
+Known Limitations (v0.1)
+------------------------
+- Conversation history is stored in-memory; restarting the API loses all history.
+- Intent classification relies on prompt engineering; complex instructions may
+  occasionally be misclassified. Structured output / function calling is the
+  recommended upgrade path.
+- The search_docs tool uses simple substring matching. Semantic search via
+  embeddings would improve recall significantly.
+- No authentication or rate limiting in the current version.

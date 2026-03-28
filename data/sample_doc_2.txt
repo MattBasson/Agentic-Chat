@@ -1,0 +1,56 @@
+Getting Started with Ollama
+===========================
+
+Ollama is a tool for running large language models locally on your own machine.
+It exposes an OpenAI-compatible REST API, making it straightforward to use with
+any code that already supports the OpenAI SDK.
+
+Installation
+------------
+Download Ollama from https://ollama.com and follow the platform-specific
+installation instructions.
+
+On macOS and Linux you can also install via:
+  curl -fsSL https://ollama.com/install.sh | sh
+
+Pulling a Model
+---------------
+Once Ollama is running, pull a model with:
+  ollama pull qwen3:latest
+
+Other good models to try:
+  ollama pull llama3.2:latest
+  ollama pull mistral:latest
+  ollama pull phi4:latest
+
+Checking Available Models
+--------------------------
+  ollama list
+
+Running the API Server
+----------------------
+Ollama starts an HTTP server on port 11434 by default. The OpenAI-compatible
+endpoint is available at:
+  http://localhost:11434/v1
+
+You can test it with curl:
+  curl http://localhost:11434/v1/chat/completions \
+    -H "Content-Type: application/json" \
+    -d '{
+      "model": "qwen3:latest",
+      "messages": [{"role": "user", "content": "Hello!"}]
+    }'
+
+Environment Variables for Agentic Chat
+---------------------------------------
+Set these in your .env file to configure which model Agentic Chat uses:
+  OLLAMA_BASE_URL=http://localhost:11434/v1
+  OLLAMA_MODEL=qwen3:latest
+
+Troubleshooting
+---------------
+- If the API returns connection refused, make sure Ollama is running:
+    ollama serve
+- If a model is slow, try a smaller variant (e.g. qwen3:1.7b instead of qwen3:latest).
+- For GPU acceleration, ensure your GPU drivers are installed and Ollama detects the GPU:
+    ollama info
