@@ -1,70 +1,64 @@
 """
 Tool registry.
 
-Centralises tool registration and dispatch. The orchestration layer (graph
-nodes) calls dispatch_tool() without knowing the implementation details of
-any individual tool.
+Two layers:
+  1. Raw functions (read_file, search_docs, get_current_datetime) — used directly
+     in unit tests and anywhere that needs plain Python callables.
+  2. LangChain @tool wrappers (LANGCHAIN_TOOLS) — bound to the LLM via
+     llm.bind_tools(LANGCHAIN_TOOLS), enabling native function calling.
+
+The wrappers capture settings (data_dir) at call time so the LLM only needs
+to supply the user-facing argument.
 
 To add a new tool:
-  1. Implement it in tools/<tool_name>.py
-  2. Import it here and add an entry to TOOL_REGISTRY.
-  3. Update agents/prompts/classifier.txt to include the new tool option.
-
-The registry is intentionally simple: a plain dict from tool name → callable.
-This design provides a clear path to MCP-compatible tool manifests later —
-each entry here maps directly to an MCP tool definition.
+  1. Implement the raw function in tools/<name>.py.
+  2. Add a @tool wrapper below with a clear docstring (it becomes the tool
+     description the LLM reads when deciding whether to call the tool).
+  3. Append the wrapper to LANGCHAIN_TOOLS.
+  4. Update agents/prompts/system.txt if the description needs reinforcement.
 """
 
-from pathlib import Path
-from typing import Any
+from langchain_core.tools import tool
 
-from apps.api.config import Settings
+from apps.api.config import get_settings
 from tools.datetime_tool import get_current_datetime
 from tools.doc_search import search_docs
 from tools.file_reader import read_file
 
-# Registry maps tool name → (callable, required_kwargs)
-# The callable signature is: fn(argument: str | None, **kwargs) -> str
-TOOL_REGISTRY: dict[str, Any] = {
-    "get_datetime": get_current_datetime,
-    "read_file": read_file,
-    "search_docs": search_docs,
-}
+
+# ── LangChain tool wrappers ──────────────────────────────────────────────────
+# Docstrings are used by the LLM as tool descriptions — keep them precise.
+
+@tool
+def get_datetime_tool() -> str:
+    """Return the current UTC date and time in ISO 8601 format."""
+    return get_current_datetime()
 
 
-def dispatch_tool(tool_name: str | None, argument: str | None, settings: Settings) -> str:
+@tool
+def read_file_tool(filename: str) -> str:
+    """Read a specific text file by name from the local data directory.
+
+    Use this when the user asks to read, show, open, or display a file.
+    The filename should be a plain name like 'notes.txt', not a path.
     """
-    Look up and invoke a tool by name.
+    settings = get_settings()
+    try:
+        return read_file(filename=filename, data_dir=settings.data_path)
+    except (FileNotFoundError, ValueError) as exc:
+        return f"Error reading file: {exc}"
 
-    Args:
-        tool_name:  Name of the tool (must match a key in TOOL_REGISTRY).
-        argument:   Optional string argument (filename, query, etc.).
-        settings:   App settings (provides data_dir path).
 
-    Returns:
-        Tool output as a string.
+@tool
+def search_docs_tool(query: str) -> str:
+    """Search local documents for information matching a query string.
 
-    Raises:
-        ValueError: If the tool name is not found in the registry.
+    Use this when the user asks to search documents, find information in files,
+    or look something up in local notes or docs.
     """
-    if not tool_name or tool_name not in TOOL_REGISTRY:
-        available = ", ".join(TOOL_REGISTRY.keys())
-        raise ValueError(f"Unknown tool: '{tool_name}'. Available: {available}")
+    settings = get_settings()
+    return search_docs(query=query, data_dir=settings.data_path)
 
-    data_dir: Path = settings.data_path
 
-    if tool_name == "get_datetime":
-        return get_current_datetime()
-
-    if tool_name == "read_file":
-        filename = argument or ""
-        if not filename:
-            return "Error: no filename provided to read_file."
-        return read_file(filename=filename, data_dir=data_dir)
-
-    if tool_name == "search_docs":
-        query = argument or ""
-        return search_docs(query=query, data_dir=data_dir)
-
-    # Unreachable given the check above, but keeps type checkers happy
-    raise ValueError(f"Unhandled tool: '{tool_name}'")
+# Ordered list passed to llm.bind_tools()
+LANGCHAIN_TOOLS = [get_datetime_tool, read_file_tool, search_docs_tool]

@@ -5,30 +5,41 @@ Accepts a ChatRequest and returns a text/event-stream (SSE) response.
 Each SSE event is a JSON-encoded StreamEvent object:
 
   data: {"type": "status", "content": "thinking"}
-  data: {"type": "status", "content": "using tool: get_datetime"}
+  data: {"type": "status", "content": "using tool: get_datetime_tool"}
   data: {"type": "token",  "content": "The current time is..."}
+  data: {"type": "error",  "content": "Something went wrong"}
+  data: {"type": "trace",  "content": "<run-id>"}
   data: {"type": "done",   "content": ""}
 
-The frontend reads these events and updates the UI accordingly.
+Conversation history is stored in SQLite as serialised LangChain BaseMessage
+objects so it survives server restarts and is passed directly to the LLM on
+every turn, giving the model full context.
 """
 
-import json
 import logging
-from collections import defaultdict
 
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 
 from agents.graph.supervisor import run_graph
-from agents.schemas.chat import ChatRequest, StreamEvent
+from agents.schemas.chat import ChatMessage, ChatRequest, StreamEvent
+from apps.api.db import load_conversation, save_message
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
-# In-memory conversation store: {conversation_id: [{"role": ..., "content": ...}]}
-# Suitable for a single-process POC. Replace with a DB-backed store for production.
-_conversation_store: dict[str, list[dict]] = defaultdict(list)
+
+def _chat_messages_to_base(messages: list[ChatMessage]) -> list[BaseMessage]:
+    """Convert wire-format ChatMessage objects to LangChain BaseMessage objects."""
+    result: list[BaseMessage] = []
+    for m in messages:
+        if m.role == "user":
+            result.append(HumanMessage(content=m.content))
+        else:
+            result.append(AIMessage(content=m.content))
+    return result
 
 
 def _sse(event: StreamEvent) -> str:
@@ -42,11 +53,14 @@ async def chat_endpoint(req: ChatRequest) -> StreamingResponse:
     Main chat endpoint. Runs the LangGraph supervisor graph and streams
     SSE events back to the client.
     """
-    history = _conversation_store[req.conversation_id]
+    history: list[BaseMessage] = await load_conversation(req.conversation_id)
 
-    # Seed history from the request if the client provides it (e.g. on first load)
+    # Seed history from the request if the client provides it on first load
     if not history and req.history:
-        history.extend([m.model_dump() for m in req.history])
+        seed = _chat_messages_to_base(req.history)
+        for msg in seed:
+            await save_message(req.conversation_id, msg)
+        history.extend(seed)
 
     async def event_stream():
         assistant_tokens: list[str] = []
@@ -62,15 +76,22 @@ async def chat_endpoint(req: ChatRequest) -> StreamingResponse:
                 elif event["type"] == "token":
                     assistant_tokens.append(event["content"])
                     yield _sse(StreamEvent(type="token", content=event["content"]))
+                elif event["type"] == "error":
+                    yield _sse(StreamEvent(type="error", content=event["content"]))
+                elif event["type"] == "trace":
+                    yield _sse(StreamEvent(type="trace", content=event["content"]))
 
         except Exception as exc:
-            logger.exception("Error during graph execution: %s", exc)
+            logger.exception("Unhandled error during graph execution: %s", exc)
             yield _sse(StreamEvent(type="error", content=str(exc)))
         finally:
-            # Persist the exchange regardless of success/error
-            history.append({"role": "user", "content": req.message})
+            # Persist the exchange to SQLite so history survives server restarts.
+            await save_message(req.conversation_id, HumanMessage(content=req.message))
             if assistant_tokens:
-                history.append({"role": "assistant", "content": "".join(assistant_tokens)})
+                await save_message(
+                    req.conversation_id,
+                    AIMessage(content="".join(assistant_tokens)),
+                )
             yield _sse(StreamEvent(type="done", content=""))
 
     return StreamingResponse(
@@ -78,6 +99,6 @@ async def chat_endpoint(req: ChatRequest) -> StreamingResponse:
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",  # disable nginx buffering if deployed behind nginx
+            "X-Accel-Buffering": "no",
         },
     )

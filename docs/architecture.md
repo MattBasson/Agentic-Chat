@@ -124,9 +124,10 @@ Where `<json>` is a serialised `StreamEvent`:
 | `type`   | `content`                          | When emitted                          |
 |----------|------------------------------------|---------------------------------------|
 | `status` | `"thinking"`                       | Immediately when request is received  |
-| `status` | `"using tool: <name>"`             | When execute_tool node starts         |
+| `status` | `"using tool: <name>"`             | When a tool node starts               |
 | `token`  | `"<text fragment>"`                | For each streamed LLM output token    |
 | `error`  | `"<error message>"`                | On unrecoverable error (stream ends)  |
+| `trace`  | `"<run-id>"`                       | After streaming; only when LangSmith tracing is enabled |
 | `done`   | `""`                               | End of stream                         |
 
 The frontend uses `fetch()` + `ReadableStream` (not `EventSource`) to read this
@@ -162,21 +163,93 @@ these functions in an MCP server later.
 
 ## Conversation State Model
 
-Conversation history is held in-memory in the API process:
+Conversation history is persisted in a local SQLite database (`chat.db` by
+default, configurable via `DATABASE_PATH`).
 
-```python
-# apps/api/routes/chat.py
-_conversation_store: dict[str, list[dict]] = defaultdict(list)
-# key: conversation_id (UUID from client)
-# value: [{"role": "user"|"assistant", "content": str}, ...]
+### Schema
+
+```sql
+-- One row per conversation thread
+CREATE TABLE conversations (
+    id         TEXT PRIMARY KEY,   -- UUID generated client-side
+    created_at TEXT NOT NULL       -- ISO-8601 UTC timestamp
+);
+
+-- One row per message (human or AI)
+CREATE TABLE messages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL,   -- "human", "ai", "tool", …
+    content         TEXT NOT NULL,   -- full LangChain message dict as JSON
+    created_at      TEXT NOT NULL
+);
 ```
 
-Each request appends to the history after the response is complete. The
-`conversation_id` is generated client-side on page load and sent with every
-request, so the server can maintain conversation context.
+Messages are serialised with LangChain's `messages_to_dict` /
+`messages_from_dict` helpers so `HumanMessage`, `AIMessage`, `ToolMessage`, and
+`SystemMessage` all round-trip correctly. The `role` column stores a plain
+string for easy querying; the `content` column holds the full serialised dict
+for lossless deserialisation back into typed `BaseMessage` objects.
 
-**Limitations:** This state is lost on server restart. For persistence, replace
-`_conversation_store` with a SQLite-backed store.
+### Persistence layer (`apps/api/db.py`)
+
+| Function | Purpose |
+|---|---|
+| `init_db(path)` | Create tables if absent — call once at startup |
+| `load_conversation(id)` | Return all messages oldest-first |
+| `save_message(id, message)` | Upsert conversation row + append message |
+| `list_conversations()` | Return `[{id, created_at, message_count}]` desc |
+| `delete_conversation(id)` | Cascade-delete conversation + messages |
+
+### Conversation management API
+
+```
+GET    /conversations          List all conversations
+GET    /conversations/{id}     Full message history for one conversation
+DELETE /conversations/{id}     Delete conversation and all its messages
+```
+
+The `conversation_id` is generated client-side on page load and sent with
+every `/chat` request. History is loaded from SQLite at the start of each
+turn and persisted immediately after.
+
+---
+
+## LangSmith Tracing
+
+LangSmith provides a hosted trace viewer for LangChain / LangGraph runs.
+Tracing is **opt-in** and requires no code changes — it is enabled entirely
+through environment variables.
+
+### Enabling tracing
+
+```dotenv
+LANGSMITH_API_KEY=lsv2_...   # from smith.langchain.com → Settings → API Keys
+LANGSMITH_TRACING=true
+LANGSMITH_PROJECT=agentic-chat   # logical project name in LangSmith
+```
+
+At startup, `apps/api/main.py` calls `_configure_langsmith(settings)` which
+sets the `LANGCHAIN_TRACING_V2`, `LANGCHAIN_API_KEY`, and `LANGCHAIN_PROJECT`
+environment variables that the LangChain SDK reads automatically. When
+`LANGSMITH_API_KEY` is empty or `LANGSMITH_TRACING` is `false`, the function
+is a no-op and no network calls are made.
+
+### Run ID and trace SSE event
+
+Each call to `run_graph()` generates a `uuid4` run ID that is passed to
+`astream_events(..., run_id=run_id)`. This ties all spans in a single
+agent turn to one LangSmith trace. After streaming completes, a final SSE
+event is emitted:
+
+```json
+{"type": "trace", "content": "<run-id>"}
+```
+
+Clients can use this to construct a deep-link into the LangSmith UI:
+`https://smith.langchain.com/o/<org>/projects/p/<project>/r/<run-id>`.
+
+When tracing is disabled the `trace` event is never emitted.
 
 ---
 
@@ -223,21 +296,19 @@ handler with minimal changes.
 |------------------------------|------------------------------------------------------|
 | Add a tool                   | `tools/`, `tools/registry.py`, `prompts/classifier.txt` |
 | Swap LLM provider            | `providers/llm/adapter.py` + `.env`                  |
-| Add conversation persistence | `apps/api/routes/chat.py` → replace `_conversation_store` |
+| Add conversation persistence | Implemented — `apps/api/db.py` + `routes/conversations.py` |
 | Add structured output        | Replace prompt-based classification with function calling in `nodes.py` |
-| Add tracing                  | Wrap `run_graph()` with LangSmith or OTEL spans      |
+| Add tracing                  | Implemented — set `LANGSMITH_API_KEY` + `LANGSMITH_TRACING=true` |
 | Add auth                     | FastAPI dependency injection on `/chat`               |
 | Add more agent nodes         | `agents/graph/nodes.py` + `supervisor.py`            |
 | Semantic doc search          | Replace `tools/doc_search.py` internals with embeddings |
 
 ---
 
-## Known Limitations (v0.1)
+## Known Limitations
 
-- Intent classification is prompt-based; unusual phrasings may mismatch.
-  Structured output / function calling would be more reliable.
-- Conversation history is in-memory; lost on restart.
 - No authentication or rate limiting.
 - Single-node graph; no parallel tool execution.
 - `search_docs` uses substring matching (case-insensitive) only.
 - No evaluation harness yet (the `evals/` directory is a placeholder).
+- SQLite is single-writer; for high-concurrency deployments consider PostgreSQL.
