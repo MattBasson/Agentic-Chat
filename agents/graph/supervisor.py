@@ -28,6 +28,8 @@ run_graph() is the public interface used by the /chat SSE endpoint.
 """
 
 import logging
+import os
+import uuid
 from typing import AsyncGenerator
 
 from langgraph.graph import END, StateGraph
@@ -82,8 +84,11 @@ async def run_graph(
     Yields:
         {"type": "status", "content": str}  — state updates / tool use
         {"type": "token",  "content": str}  — streamed LLM tokens
+        {"type": "trace",  "content": str}  — LangSmith run ID (when tracing enabled)
     """
     from langchain_core.messages import HumanMessage
+
+    run_id = str(uuid.uuid4())
 
     initial_state: AgentState = {
         "messages": list(history) + [HumanMessage(content=user_message)],
@@ -94,7 +99,7 @@ async def run_graph(
     # tool-call JSON tokens and only stream the final synthesis tokens.
     in_tool_phase = False
 
-    async for event in _graph.astream_events(initial_state, version="v2"):
+    async for event in _graph.astream_events(initial_state, version="v2", run_id=run_id):
         event_type = event.get("event", "")
         node = event.get("metadata", {}).get("langgraph_node", "")
 
@@ -119,3 +124,7 @@ async def run_graph(
         # ── Log notable graph transitions ──────────────────────────────────
         elif event_type == "on_chain_start" and node == "agent":
             logger.debug("agent node starting")
+
+    # Emit a trace event so clients can link to LangSmith if tracing is active.
+    if os.getenv("LANGCHAIN_TRACING_V2") == "true":
+        yield {"type": "trace", "content": run_id}

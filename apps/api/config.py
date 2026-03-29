@@ -31,9 +31,21 @@ class Settings(BaseSettings):
     # Resolved to an absolute path at startup
     data_dir: str = "./data"
 
+    # --- Persistence ---
+    database_path: str = "./chat.db"
+
+    # --- LangSmith tracing (all optional; tracing is disabled if langsmith_api_key is unset) ---
+    langsmith_api_key: str = ""
+    langsmith_tracing: bool = False
+    langsmith_project: str = "agentic-chat"
+
     @property
     def data_path(self) -> Path:
         return Path(self.data_dir).resolve()
+
+    @property
+    def db_path(self) -> Path:
+        return Path(self.database_path).resolve()
 
 
 @lru_cache
